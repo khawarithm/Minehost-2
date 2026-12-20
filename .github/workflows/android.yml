@@ -1,0 +1,106 @@
+name: Android CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KS_B64: ${{ secrets.MINEHOST_KEYSTORE_BASE64 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Prepare Android SDK (bawaan runner)
+        shell: bash
+        run: |
+          set +e
+          echo "ANDROID_HOME=${ANDROID_HOME:-<kosong>}  ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<kosong>}"
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ls "$SDK" 2>&1 | head -20
+          ls "$SDK/platforms" "$SDK/build-tools" 2>&1 | head -20
+          echo "sdk.dir=$SDK" > local.properties
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager)"
+          echo "sdkmanager: ${SDKM:-tidak ditemukan}"
+          if [ -n "$SDKM" ]; then
+            yes 2>/dev/null | "$SDKM" --licenses > /dev/null 2>&1
+            [ -d "$SDK/platforms/android-35" ] || "$SDKM" "platforms;android-35"
+            [ -d "$SDK/build-tools/35.0.0" ] || "$SDKM" "build-tools;35.0.0"
+          fi
+          exit 0
+
+      - name: Build PRoot native (best effort)
+        continue-on-error: true
+        run: |
+          if [ -f app/src/main/jniLibs/arm64-v8a/libproot.so ] && [ -f app/src/main/jniLibs/arm64-v8a/libproot-loader.so ]; then
+            echo "libproot sudah ada di repo; build native dilewati."
+          else
+            bash native/build-proot.sh
+          fi
+
+      - name: Report PRoot status
+        run: |
+          if [ -f app/src/main/jniLibs/arm64-v8a/libproot.so ]; then echo "PRoot: ADA"; else echo "::warning::PRoot TIDAK terbangun; APK tidak dapat menyiapkan runtime."; fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Ensure Gradle wrapper
+        run: |
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "gradle-wrapper.jar tidak ada di repo; membuat wrapper (Gradle 8.9)."
+            gradle wrapper --gradle-version 8.9
+          fi
+          chmod +x gradlew
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Unit tests
+        run: ./gradlew --no-daemon --console=plain :app:testDebugUnitTest
+
+      - name: Lint
+        run: ./gradlew --no-daemon :app:lintDebug
+
+      - name: Build debug APK
+        run: ./gradlew --no-daemon :app:assembleDebug
+
+      - name: Rename debug APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk Minehost-debug.apk
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minehost-debug.apk
+          path: Minehost-debug.apk
+
+      - name: Build release APK (hanya jika signing tersedia)
+        if: ${{ env.KS_B64 != '' }}
+        env:
+          MINEHOST_KEYSTORE_PASSWORD: ${{ secrets.MINEHOST_KEYSTORE_PASSWORD }}
+          MINEHOST_KEY_ALIAS: ${{ secrets.MINEHOST_KEY_ALIAS }}
+          MINEHOST_KEY_PASSWORD: ${{ secrets.MINEHOST_KEY_PASSWORD }}
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export MINEHOST_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          ./gradlew --no-daemon :app:assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk Minehost-release.apk
+
+      - name: Upload release APK
+        if: ${{ hashFiles('Minehost-release.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minehost-release.apk
+          path: Minehost-release.apk
